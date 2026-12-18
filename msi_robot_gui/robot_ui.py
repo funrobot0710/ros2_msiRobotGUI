@@ -12,7 +12,7 @@ import numpy
 import cv2
 
 from rclpy.node           import Node
-from rclpy.qos            import qos_profile_default
+from rclpy.qos            import qos_profile_default, qos_profile_sensor_data
 from rclpy.action         import ActionClient
 
 from std_msgs.msg         import String, Float32, Float32MultiArray
@@ -36,10 +36,11 @@ from PyQt5.QtWidgets      import QApplication, QMainWindow, QTextEdit
 #from robot_interfaces.msg import BridgeStringMultiArray, BridgeBoolMultiArray, BridgeFloat32MultiArray, BridgeJointStateWithAccel
 
 from nav_msgs.msg         import Odometry
-from sensor_msgs.msg      import Image
+from sensor_msgs.msg      import Image, LaserScan
 from cv_bridge            import CvBridge
 
 from .submodule.UI_window import Ui_MainWindow
+from .submodule.laser_view import LASERS
 #from omni.isaac.sensor import Camera
 
 
@@ -55,6 +56,9 @@ GUI_VERISON="Car_20261216_1"
 GUI_NAME   ="Nav3_"
 
 TASK_ACTION_NAME = '/msi_algorithm/task'   # served by msi_robot_behavior/algorithm_task
+UPDATE_WARNING_SEC = 2.0   # s, odometry/camera/laser not updated for longer than this: orange
+UPDATE_DANGER_SEC  = 5.0   # s, odometry/camera/laser not updated for longer than this: red
+STATUS_COLOR = {"safe": "green", "warning": "#fcae1e", "danger": "#fa4949", "off": "#646262"}
 ICON_SIZE = 15   # px, size of a normal target/assign icon (small path icons are 8 px)
 
 def RTOD(radian):
@@ -265,12 +269,31 @@ class UIController(Node, QMainWindow):
         self.timer.timeout.connect(self.spin_ros)
         self.timer.start(100)
 
+        # activation_power_button 的背景顏色 = odometry 更新狀態
+        self.odom_update_time = None   # 最後一次收到 odometry 的時間，None = 尚未收到
+        # 鏡頭、雷射按鈕：選取時顯示更新狀態，未選取時為灰色
+        self.image_update_time = [None, None, None]
+        self.laser_update_time = [None, None]
+        self.ui.viewerSensor_camera_button.clicked.connect(self.update_sensor_status)
+        self.ui.viewerSensor_laser_button.clicked.connect(self.update_sensor_status)
+        self.update_sensor_status()
+
+        self.status_timer = QTimer(self)
+        self.status_timer.timeout.connect(self.update_odom_status)
+        self.status_timer.timeout.connect(self.update_sensor_status)
+        self.status_timer.start(200)
+
         # callback
         self.log_subscriber      = self.create_subscription(String, '/log_publisher', self.log_callback, 10)
         self.odometry_subscriber = self.create_subscription(Odometry, '/odom', self.callback_odometry, 10)
-        self.image0_subscriber   = self.create_subscription(Image, '/camera_space8/camera8/color/image_raw', self.callback_image0, 10)
-        self.image1_subscriber   = self.create_subscription(Image, '/navi_cam', self.callback_image1, 10)
-        self.image2_subscriber   = self.create_subscription(Image, '/camera_space9/camera9/color/image_raw', self.callback_image2, 10)
+        self.image0_subscriber   = self.create_subscription(Image, '/front_left/color/image_raw', self.callback_image0, 10)
+        self.image1_subscriber   = self.create_subscription(Image, '/front_right/color/image_raw', self.callback_image1, 10)
+        self.image2_subscriber   = self.create_subscription(Image, '/rear/color/image_raw', self.callback_image2, 10)
+        self.laser0_subscriber   = self.create_subscription(LaserScan, LASERS[0]["topic"], lambda msg: self.callback_laser(msg, 0), qos_profile_sensor_data)
+        self.laser1_subscriber   = self.create_subscription(LaserScan, LASERS[1]["topic"], lambda msg: self.callback_laser(msg, 1), qos_profile_sensor_data)
+        # self.image0_subscriber   = self.create_subscription(Image, '/camera_space8/camera8/color/image_raw', self.callback_image0, 10)
+        # self.image1_subscriber   = self.create_subscription(Image, '/navi_cam', self.callback_image1, 10)
+        # self.image2_subscriber   = self.create_subscription(Image, '/camera_space9/camera9/color/image_raw', self.callback_image2, 10)
         # self.image2_subscriber = self.create_subscription(Image, '/navi_cam', self.callback_image2, 10)
         # /camera/camera/color/image_raw
         # Connect the log signal to the log display method
@@ -283,7 +306,7 @@ class UIController(Node, QMainWindow):
 
         self.ui.activation_set_button.clicked.connect(lambda: self.activate_robot(self.ui.activation_set_button))
         self.ui.activation_load_button.clicked.connect(lambda: self.activate_loadFile(self.ui.activation_load_button))
-        self.ui.activation_power_button.clicked.connect(lambda: self.activate_command(self.ui.activation_play_button, "power"))        
+        self.ui.activation_power_button.clicked.connect(lambda: self.activate_command(self.ui.activation_power_button, "power"))        
         self.ui.activation_play_pause_button.clicked.connect(lambda: self.activate_command(self.ui.activation_play_pause_button, "play/resume"))
         self.ui.activation_reset_button.clicked.connect(lambda: self.activate_command(self.ui.activation_reset_button, "reset"))
         self.ui.activation_undo_button.clicked.connect(lambda: self.activate_command(self.ui.activation_undo_button, "undo")) # Undo（復原）
@@ -328,7 +351,38 @@ class UIController(Node, QMainWindow):
         self.mapHeight= self.ui.viewer_mapHeight
 
     # Activation
+    def update_status(self, update_times):
+        """依最久沒更新的一個來源決定狀態；None = 尚未收到。"""
+        if None in update_times:
+            return "danger"         # 紅
+        elapsed = time.monotonic() - min(update_times)
+        if elapsed > UPDATE_DANGER_SEC:
+            return "danger"         # 紅
+        if elapsed > UPDATE_WARNING_SEC:
+            return "warning"        # 橘
+        return "safe"               # 綠
+
+    def update_odom_status(self):
+        state  = self.update_status([self.odom_update_time])
+        button = self.ui.activation_power_button
+        if button.property("state") != state:
+            button.setProperty("state", state)
+            self.ui.toggleButtonStyle(button)
+
+    def update_sensor_status(self):
+        # 這兩個按鈕的 state 屬性代表是否被選取 ("true")，所以只改顏色
+        for button, update_times in ((self.ui.viewerSensor_camera_button, self.image_update_time),
+                                     (self.ui.viewerSensor_laser_button,  self.laser_update_time)):
+            selected = button.property("state") == "true"
+            color = STATUS_COLOR[self.update_status(update_times) if selected else "off"]
+            style = f"background-color: {color};"
+            if button.styleSheet() != style:
+                button.setStyleSheet(style)
+
     def callback_odometry(self, msg):
+        self.odom_update_time = time.monotonic()
+        self.update_odom_status()
+
         # 1. 取得目前位置
         self.odom_x = round(msg.pose.pose.position.x, 2)
         self.odom_y = round(msg.pose.pose.position.y, 2)
@@ -361,6 +415,7 @@ class UIController(Node, QMainWindow):
 
     # from sensor_msgs.msg import Image
     def callback_image0(self, msg):
+        self.image_update_time[0] = time.monotonic()
         sensor_mode = self.ui.viewerSensor_camera_button.property("state")
         if sensor_mode != "true":
             return
@@ -373,6 +428,7 @@ class UIController(Node, QMainWindow):
         self.ui.drawImage(current_image, 0)
 
     def callback_image1(self, msg):
+        self.image_update_time[1] = time.monotonic()
         sensor_mode = self.ui.viewerSensor_camera_button.property("state")
         if sensor_mode != "true":
             return
@@ -385,6 +441,7 @@ class UIController(Node, QMainWindow):
         self.ui.drawImage(current_image, 1)
 
     def callback_image2(self, msg):
+        self.image_update_time[2] = time.monotonic()
         sensor_mode = self.ui.viewerSensor_camera_button.property("state")
         if sensor_mode != "true":
             return
@@ -395,6 +452,11 @@ class UIController(Node, QMainWindow):
             print(e)
 
         self.ui.drawImage(current_image, 2)
+
+    def callback_laser(self, msg, laser_id):
+        self.laser_update_time[laser_id] = time.monotonic()
+        if self.ui.isLaserMode():
+            self.ui.drawLaser(msg, laser_id)
 
     def update_info(self):
         # map
@@ -926,6 +988,10 @@ class UIController(Node, QMainWindow):
 
     def spin_ros(self):
         rclpy.spin_once(self, timeout_sec=0.1)
+        # spin_once 一次只處理一則訊息；把其他 topic 已到的訊息也處理掉，
+        # 否則加上雷射後鏡頭、odom 的更新會變慢
+        for _ in range(7):
+            rclpy.spin_once(self, timeout_sec=0)
 
     def show_log(self, msg):
         current_time = QTime.currentTime().toString("hh:mm:ss")
@@ -1012,7 +1078,8 @@ class UIController(Node, QMainWindow):
             self.robot1_command_publisher.publish(msg)
 
         current_time = QTime.currentTime().toString("hh:mm:ss")
-        self.ui.system_log_browser.append(f"[{current_time}]:lv:{self.cur_drive_linear} av:{self.cur_drive_angular}")
+        cur_av_degree= round(self.cur_drive_angular,1)
+        self.ui.system_log_browser.append(f"[{current_time}]:lv:{self.cur_drive_linear} av:{self.cur_drive_angular} ({cur_av_degree})")
 
     # 直接控制ros2節點
     def chassis_control(self):

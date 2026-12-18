@@ -22,6 +22,8 @@ from std_msgs.msg import String
 import os
 import cv2
 
+from .laser_view import LaserView, LASERS, scan_to_robot
+
 
 NUM_CAR    =    10
 NUM_TARGET = 20000
@@ -336,8 +338,9 @@ class Ui_MainWindow(object):
         self.activation_power_button.setObjectName("activation_power_button")
         self.activation_power_button.setObjectName("styleGroup1")
         self.activation_power_button.setIcon(icon_power_on)
-        self.activation_power_button.setProperty("state","default")
-        self.activation_power_button.clicked.connect(lambda: self.toggleButtonStyle(self.activation_power_button))
+        # 背景顏色表示 odometry 更新狀態，由 robot_ui.update_odom_status 控制；初始為未更新 (紅色)
+        self.activation_power_button.setProperty("state","danger")
+        self.activation_power_button.setStyleSheet("background-color: #fa4949;")
 
         icon_reset = QtGui.QIcon()
         icon_reset.addPixmap(QtGui.QPixmap(os.path.join(icons_dir,"reset.svg")), QtGui.QIcon.Normal, QtGui.QIcon.Off)          
@@ -703,7 +706,7 @@ class Ui_MainWindow(object):
         self.remoteControl_incAvValue = NoTabTextEdit(self.remoteInc_frame)
         self.remoteControl_incAvValue.setGeometry(QtCore.QRect(35,33, 40, 30))
         self.remoteControl_incAvValue.setObjectName("remoteControl_incAvValue")
-        self.remoteControl_incAvValue.setText("0.01")
+        self.remoteControl_incAvValue.setText("0.1")
 
 
         # self.remoteControl_accText = QtWidgets.QLabel(self.remoteAcc_frame)
@@ -943,23 +946,37 @@ class Ui_MainWindow(object):
         icon_sort.addPixmap(QtGui.QPixmap(os.path.join(icons_dir, "sort.svg")), QtGui.QIcon.Normal, QtGui.QIcon.Off)
 
         self.viewerSensor_sort_button = QtWidgets.QPushButton(self.viewer_sensor_large_frame)
-        self.viewerSensor_sort_button.setGeometry(QtCore.QRect(325, 5, 30, 30))
+        self.viewerSensor_sort_button.setGeometry(QtCore.QRect(290, 5, 30, 30))
         self.viewerSensor_sort_button.setObjectName("viewerSensor_cloud_button")
         self.viewerSensor_sort_button.setObjectName("styleGroup1")
         self.viewerSensor_sort_button.setIcon(icon_sort)
+        self.viewerSensor_sort_button.setIconSize(QSize(22,22))
         self.viewerSensor_sort_button.setProperty("state","default")
-        self.viewerSensor_sort_button.clicked.connect(lambda: self.toggleButtonStyle(self.viewerSensor_sort_button))
+        self.viewerSensor_sort_button.clicked.connect(self.sortSensorView)
 
         icon_cloud = QtGui.QIcon()
         icon_cloud.addPixmap(QtGui.QPixmap(os.path.join(icons_dir, "cloud.svg")), QtGui.QIcon.Normal, QtGui.QIcon.Off)
 
         self.viewerSensor_cloud_button = QtWidgets.QPushButton(self.viewer_sensor_large_frame)
-        self.viewerSensor_cloud_button.setGeometry(QtCore.QRect(360, 5, 30, 30))
+        self.viewerSensor_cloud_button.setGeometry(QtCore.QRect(325, 5, 30, 30))
         self.viewerSensor_cloud_button.setObjectName("viewerSensor_cloud_button")
         self.viewerSensor_cloud_button.setObjectName("styleGroup1")
         self.viewerSensor_cloud_button.setIcon(icon_cloud)
+        self.viewerSensor_cloud_button.setIconSize(QSize(22,22))
         self.viewerSensor_cloud_button.setProperty("state","default")
         self.viewerSensor_cloud_button.clicked.connect(lambda: self.toggleButtonStyle(self.viewerSensor_cloud_button))
+
+        icon_laser = QtGui.QIcon()
+        icon_laser.addPixmap(QtGui.QPixmap(os.path.join(icons_dir, "laser.svg")), QtGui.QIcon.Normal, QtGui.QIcon.Off)
+
+        self.viewerSensor_laser_button = QtWidgets.QPushButton(self.viewer_sensor_large_frame)
+        self.viewerSensor_laser_button.setGeometry(QtCore.QRect(360, 5, 30, 30))
+        self.viewerSensor_laser_button.setObjectName("viewerSensor_laser_button")
+        self.viewerSensor_laser_button.setObjectName("styleGroup1")
+        self.viewerSensor_laser_button.setIcon(icon_laser)
+        self.viewerSensor_laser_button.setIconSize(QSize(22,22))
+        self.viewerSensor_laser_button.setProperty("state","default")
+        self.viewerSensor_laser_button.clicked.connect(self.clickLaserButton)
 
         icon_camera = QtGui.QIcon()
         icon_camera.addPixmap(QtGui.QPixmap(os.path.join(icons_dir, "camera.svg")), QtGui.QIcon.Normal, QtGui.QIcon.Off)
@@ -969,8 +986,9 @@ class Ui_MainWindow(object):
         self.viewerSensor_camera_button.setObjectName("viewerSensor_camera_button")
         self.viewerSensor_camera_button.setObjectName("styleGroup1")
         self.viewerSensor_camera_button.setIcon(icon_camera)
+        self.viewerSensor_camera_button.setIconSize(QSize(22,22))
         self.viewerSensor_camera_button.setProperty("state","default")
-        self.viewerSensor_camera_button.clicked.connect(lambda: self.toggleButtonStyle(self.viewerSensor_camera_button))
+        self.viewerSensor_camera_button.clicked.connect(self.clickCameraButton)
 
         self.viewerSensor_label = QtWidgets.QLabel(self.viewer_sensor_large_frame)
         self.viewerSensor_label.setGeometry(QtCore.QRect(10, 5, 211, 21))
@@ -1009,6 +1027,12 @@ class Ui_MainWindow(object):
         self.viewerCamera_1_lable = QtWidgets.QLabel(self.viewerCamera_1_frame)
         self.viewerCamera_1_lable.setGeometry(QtCore.QRect(5, 5, 411, 138))
 
+        # 0: 0上1下, 1: 0左1右, 2: 0下1上, 3: 0右1左 (每按一次 sort 鈕向左轉 90 度)
+        self.viewerCamera_rotation = 0
+        self.viewerCamera_raw = {0: None, 1: None}
+        self.viewerCamera_0_lable.setAlignment(Qt.AlignCenter)
+        self.viewerCamera_1_lable.setAlignment(Qt.AlignCenter)
+
         self.viewerCamera_2_frame = QtWidgets.QFrame(self.viewerSensor_middle_frame)
         self.viewerCamera_2_frame.setGeometry(QtCore.QRect(0, 296, 421, 148))
         self.viewerCamera_2_frame.setFrameShape(QtWidgets.QFrame.StyledPanel)
@@ -1017,6 +1041,15 @@ class Ui_MainWindow(object):
 
         self.viewerCamera_2_lable = QtWidgets.QLabel(self.viewerCamera_2_frame)
         self.viewerCamera_2_lable.setGeometry(QtCore.QRect(5, 5, 411, 138))
+        self.viewerCamera_2_lable.setAlignment(Qt.AlignCenter)
+
+        # 雷射畫面：上 = 前雷射, 下 = 後雷射；合併時只用 viewerLaser_0_frame 顯示兩個雷射
+        self.viewerLaser_merged = False
+        self.viewerLaser_0_frame = LaserView([0], self.viewerSensor_middle_frame)
+        self.viewerLaser_0_frame.setObjectName("viewerLaser_0_frame")
+        self.viewerLaser_1_frame = LaserView([1], self.viewerSensor_middle_frame)
+        self.viewerLaser_1_frame.setObjectName("viewerLaser_1_frame")
+        self.updateSensorView()
 
         self.sensorTest_large_frame = QtWidgets.QFrame(self.centralwidget)
         self.sensorTest_large_frame.setGeometry(QtCore.QRect(1170, 5, 181, 336))
@@ -1577,12 +1610,101 @@ class Ui_MainWindow(object):
         bytes_per_line = 3 * width
         q_image = QImage(img_array.data, width, height, bytes_per_line, QImage.Format_RGB888)
 
-        if frame_id==0:
-            self.viewerCamera_0_lable.setPixmap(QPixmap.fromImage(q_image))
-        elif frame_id==1:
-            self.viewerCamera_1_lable.setPixmap(QPixmap.fromImage(q_image))
+        if frame_id==0 or frame_id==1:
+            # 保留原始影像，旋轉排版時可用原圖重新繪製 (避免對已縮小的圖再縮放而變糊)
+            self.viewerCamera_raw[frame_id] = QPixmap.fromImage(q_image)
+            self.renderCamera(frame_id)
         else:
-            self.viewerCamera_2_lable.setPixmap(QPixmap.fromImage(q_image))
+            # 等比例縮小，完整放進 label (置中，不裁切)
+            label = self.viewerCamera_2_lable
+            label.setPixmap(QPixmap.fromImage(q_image).scaled(label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def rotatePixmap(self, pixmap, quarter_turns_left):
+        # Qt 的 rotate 正值為順時針，向左轉 = 負角度
+        if quarter_turns_left % 4 == 0:
+            return pixmap
+        return pixmap.transformed(QTransform().rotate(-90 * (quarter_turns_left % 4)))
+
+    def renderCamera(self, frame_id):
+        # 依目前旋轉狀態轉向後，等比例縮放放進 label (置中，不裁切)
+        raw = self.viewerCamera_raw.get(frame_id)
+        if raw is None or raw.isNull():
+            return
+        label = self.viewerCamera_0_lable if frame_id == 0 else self.viewerCamera_1_lable
+        pixmap = self.rotatePixmap(raw, self.viewerCamera_rotation)
+        label.setPixmap(pixmap.scaled(label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def isLaserMode(self):
+        return self.viewerSensor_laser_button.property("state") == "true"
+
+    def clickCameraButton(self):
+        # 鏡頭與雷射只會顯示其中一種
+        if self.isLaserMode():
+            self.toggleButtonStyle(self.viewerSensor_laser_button)
+        self.toggleButtonStyle(self.viewerSensor_camera_button)
+        self.updateSensorView()
+
+    def clickLaserButton(self):
+        # 按下：切到雷射並取消鏡頭；再按一次：回到鏡頭
+        self.toggleButtonStyle(self.viewerSensor_laser_button)
+        camera_on = self.viewerSensor_camera_button.property("state") == "true"
+        if camera_on == self.isLaserMode():
+            self.toggleButtonStyle(self.viewerSensor_camera_button)
+        self.updateSensorView()
+
+    def sortSensorView(self):
+        if self.isLaserMode():
+            self.viewerLaser_merged = not self.viewerLaser_merged
+            self.updateSensorView()
+        else:
+            self.rotateCameraLayout()
+
+    def updateSensorView(self):
+        laser = self.isLaserMode()
+        for frame in (self.viewerCamera_0_frame, self.viewerCamera_1_frame, self.viewerCamera_2_frame):
+            frame.setVisible(not laser)
+
+        W, H = self.viewerSensor_middle_frame.width(), self.viewerSensor_middle_frame.height()
+        if self.viewerLaser_merged:
+            self.viewerLaser_0_frame.setGeometry(QtCore.QRect(0, 0, W, H))
+            self.viewerLaser_0_frame.setLasers([0, 1])
+        else:
+            self.viewerLaser_0_frame.setGeometry(QtCore.QRect(0, 0, W, H // 2))
+            self.viewerLaser_0_frame.setLasers([0])
+        self.viewerLaser_1_frame.setGeometry(QtCore.QRect(0, H // 2, W, H - H // 2))
+        self.viewerLaser_0_frame.setVisible(laser)
+        self.viewerLaser_1_frame.setVisible(laser and not self.viewerLaser_merged)
+
+    def drawLaser(self, msg, laser_id):
+        points = scan_to_robot(msg, LASERS[laser_id]["mount"])
+        self.viewerLaser_0_frame.setPoints(laser_id, points)
+        self.viewerLaser_1_frame.setPoints(laser_id, points)
+
+    def rotateCameraLayout(self):
+        # 把 viewerCamera_0_frame + viewerCamera_1_frame 合起來的區域 (421 x 296) 整體向左轉 90 度
+        self.viewerCamera_rotation = (self.viewerCamera_rotation + 1) % 4
+
+        W, H = 421, 296
+        top    = QtCore.QRect(0, 0,      W, H // 2)
+        bottom = QtCore.QRect(0, H // 2, W, H - H // 2)
+        left   = QtCore.QRect(0,      0, W // 2,     H)
+        right  = QtCore.QRect(W // 2, 0, W - W // 2, H)
+        layouts = {
+            0: (top,    bottom),
+            1: (left,   right),
+            2: (bottom, top),
+            3: (right,  left),
+        }
+        rect0, rect1 = layouts[self.viewerCamera_rotation]
+
+        for frame, label, rect in ((self.viewerCamera_0_frame, self.viewerCamera_0_lable, rect0),
+                                   (self.viewerCamera_1_frame, self.viewerCamera_1_lable, rect1)):
+            frame.setGeometry(rect)
+            label.setGeometry(QtCore.QRect(5, 5, rect.width() - 10, rect.height() - 10))
+
+        # 用最後一張原始影像依新的旋轉與大小重新繪製
+        self.renderCamera(0)
+        self.renderCamera(1)
 
     # def paintEvent(self, button, degree):
     #     painter = QtWidgets.QStylePainter(button)
