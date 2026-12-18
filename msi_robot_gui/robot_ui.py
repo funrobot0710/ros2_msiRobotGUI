@@ -2,6 +2,7 @@
 
 from __future__ import print_function
 
+import signal
 import threading
 import math
 import time
@@ -14,6 +15,7 @@ import cv2
 from rclpy.node           import Node
 from rclpy.qos            import qos_profile_default, qos_profile_sensor_data
 from rclpy.action         import ActionClient
+from rclpy.signals        import SignalHandlerOptions
 
 from std_msgs.msg         import String, Float32, Float32MultiArray
 from action_msgs.msg      import GoalStatus
@@ -655,7 +657,7 @@ class UIController(Node, QMainWindow):
             self.frame_visible(self.ui.viewer_sensor_large_frame)
         elif keycode=="view_cmd":
             self.frame_visible(self.ui.sensorTest_large_frame)
-            self.frame_visible(self.ui.behavior_large_frame)
+            self.frame_visible(self.ui.command_panel)   # Behavior 或 SLAM
         elif keycode=="map_info":
             self.ui.menu_info_button.click()
         elif keycode=="gui_info":
@@ -1367,8 +1369,12 @@ class UIController(Node, QMainWindow):
 def main(args=None):
     settings = saveTerminalSettings()
 
-    rclpy.init(args=args)
+    # Ctrl+C / kill：由 Qt 正常結束 (會執行 app.exec_() 之後的取消任務)，
+    # 不讓 rclpy 先關閉 ROS，否則 spin_ros 會一直報 context is not valid 且視窗關不掉
+    rclpy.init(args=args, signal_handler_options=SignalHandlerOptions.NO)
     app = QApplication(sys.argv)
+    signal.signal(signal.SIGINT,  lambda *_: app.quit())
+    signal.signal(signal.SIGTERM, lambda *_: app.quit())
 
     ui_controller = UIController()  
 

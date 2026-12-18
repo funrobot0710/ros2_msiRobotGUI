@@ -1476,7 +1476,6 @@ class Ui_MainWindow(object):
         # self.system_log_showSpeed_button.setIcon(icon_showSpeed)
         # self.system_log_showSpeed_button.clicked.connect(lambda: self.toggleButtonStyle(self.system_log_showSpeed_button))
 
-
         self.behavior_large_frame = QtWidgets.QFrame(self.centralwidget)
         self.behavior_large_frame.setGeometry(QtCore.QRect(1170, 340, 181, 155))
         self.behavior_large_frame.setFrameShape(QtWidgets.QFrame.StyledPanel)
@@ -1551,6 +1550,61 @@ class Ui_MainWindow(object):
         self.behavior_8_button.setGeometry(QtCore.QRect(95,127, 80, 23))
         self.behavior_8_button.setText("Planning")
         self.behavior_8_button.setObjectName("behavior_8_button")
+
+        # SLAM 面板與 Behavior 面板共用同一個位置，點標題互相切換
+        self.slam_large_frame = QtWidgets.QFrame(self.centralwidget)
+        self.slam_large_frame.setGeometry(self.behavior_large_frame.geometry())
+        self.slam_large_frame.setFrameShape(QtWidgets.QFrame.StyledPanel)
+        self.slam_large_frame.setFrameShadow(QtWidgets.QFrame.Raised)
+        self.slam_large_frame.setObjectName("slam_large_frame")
+        self.slam_label = QtWidgets.QLabel(self.slam_large_frame)
+        self.slam_label.setGeometry(QtCore.QRect(10, 5, 160, 21))
+        self.slam_label.setFont(font)
+        self.slam_label.setText("SLAM")
+        self.slam_label.setObjectName("slam_label")
+
+        self.slam_folder_button = QtWidgets.QPushButton(self.slam_large_frame)
+        self.slam_folder_button.setGeometry(QtCore.QRect(10, 40, 80, 23))
+        self.slam_folder_button.setText("Folder")
+        self.slam_folder_button.setObjectName("slam_folder_button")
+
+        self.slam_load_button = QtWidgets.QPushButton(self.slam_large_frame)
+        self.slam_load_button.setGeometry(QtCore.QRect(10, 69, 80, 23))
+        self.slam_load_button.setText("Load")
+        self.slam_load_button.setObjectName("slam_load_button")
+
+        self.slam_save_button = QtWidgets.QPushButton(self.slam_large_frame)
+        self.slam_save_button.setGeometry(QtCore.QRect(10, 98, 80, 23))
+        self.slam_save_button.setText("Save")
+        self.slam_save_button.setObjectName("slam_save_button")
+
+        self.slam_relocate_button = QtWidgets.QPushButton(self.slam_large_frame)
+        self.slam_relocate_button.setGeometry(QtCore.QRect(95, 40, 80, 23))
+        self.slam_relocate_button.setText("Relocate")
+        self.slam_relocate_button.setObjectName("slam_relocate_button")
+
+        self.slam_reset_button = QtWidgets.QPushButton(self.slam_large_frame)
+        self.slam_reset_button.setGeometry(QtCore.QRect(95, 69, 80, 23))
+        self.slam_reset_button.setText("Reset")
+        self.slam_reset_button.setObjectName("slam_reset_button")
+
+        self.slam_resolution_button = QtWidgets.QPushButton(self.slam_large_frame)
+        self.slam_resolution_button.setGeometry(QtCore.QRect(95, 98, 80, 23))
+        self.slam_resolution_button.setText("Resolution")
+        self.slam_resolution_button.setObjectName("slam_resolution_button")
+
+        slam_font = self.slam_folder_button.font()
+        slam_font.setPixelSize(13)   # "Resolution" 用預設字級會超出 80 px
+        for button in (self.slam_folder_button, self.slam_load_button, self.slam_save_button,
+                       self.slam_relocate_button, self.slam_reset_button, self.slam_resolution_button):
+            button.setFont(slam_font)
+
+        self.behavior_label.setCursor(Qt.PointingHandCursor)
+        self.slam_label.setCursor(Qt.PointingHandCursor)
+        self.behavior_label.mousePressEvent = lambda event: self.showCommandPanel(self.slam_large_frame)
+        self.slam_label.mousePressEvent     = lambda event: self.showCommandPanel(self.behavior_large_frame)
+        self.command_panel = self.behavior_large_frame   # 目前使用的面板
+        self.slam_large_frame.hide()
 
 
 
@@ -1633,6 +1687,11 @@ class Ui_MainWindow(object):
         label = self.viewerCamera_0_lable if frame_id == 0 else self.viewerCamera_1_lable
         pixmap = self.rotatePixmap(raw, self.viewerCamera_rotation)
         label.setPixmap(pixmap.scaled(label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def showCommandPanel(self, panel):
+        self.command_panel = panel
+        self.behavior_large_frame.setVisible(panel is self.behavior_large_frame)
+        self.slam_large_frame.setVisible(panel is self.slam_large_frame)
 
     def isLaserMode(self):
         return self.viewerSensor_laser_button.property("state") == "true"
