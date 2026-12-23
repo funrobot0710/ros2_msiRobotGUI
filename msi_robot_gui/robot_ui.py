@@ -38,11 +38,13 @@ from PyQt5.QtWidgets      import QApplication, QMainWindow, QTextEdit
 #from robot_interfaces.msg import BridgeStringMultiArray, BridgeBoolMultiArray, BridgeFloat32MultiArray, BridgeJointStateWithAccel
 
 from nav_msgs.msg         import Odometry
-from sensor_msgs.msg      import Image, LaserScan
+from sensor_msgs.msg      import Image, LaserScan, PointCloud2
+from sensor_msgs_py       import point_cloud2
 from cv_bridge            import CvBridge
 
 from .submodule.UI_window import Ui_MainWindow
 from .submodule.laser_view import LASERS
+from .submodule.slam_view import LANDMARKS_TOPIC, POSE_TOPIC
 #from omni.isaac.sensor import Camera
 
 
@@ -293,6 +295,9 @@ class UIController(Node, QMainWindow):
         self.image2_subscriber   = self.create_subscription(Image, '/rear/color/image_raw', self.callback_image2, 10)
         self.laser0_subscriber   = self.create_subscription(LaserScan, LASERS[0]["topic"], lambda msg: self.callback_laser(msg, 0), qos_profile_sensor_data)
         self.laser1_subscriber   = self.create_subscription(LaserScan, LASERS[1]["topic"], lambda msg: self.callback_laser(msg, 1), qos_profile_sensor_data)
+        # 沒顯示 SLAM 地圖時也持續接收，切換過去才有完整的軌跡
+        self.landmark_subscriber = self.create_subscription(PointCloud2, LANDMARKS_TOPIC, self.callback_landmarks, qos_profile_sensor_data)
+        self.slamPose_subscriber = self.create_subscription(Odometry, POSE_TOPIC, self.callback_slamPose, qos_profile_sensor_data)
         # self.image0_subscriber   = self.create_subscription(Image, '/camera_space8/camera8/color/image_raw', self.callback_image0, 10)
         # self.image1_subscriber   = self.create_subscription(Image, '/navi_cam', self.callback_image1, 10)
         # self.image2_subscriber   = self.create_subscription(Image, '/camera_space9/camera9/color/image_raw', self.callback_image2, 10)
@@ -411,7 +416,7 @@ class UIController(Node, QMainWindow):
         self.update_info()
         self.update_icon()
 
-        if not self.is_locate:
+        if not self.is_locate and not self.ui.isSlamMap():
             self.ui.viewerMap_findCar_button.click()
             self.is_locate = True
 
@@ -459,6 +464,15 @@ class UIController(Node, QMainWindow):
         self.laser_update_time[laser_id] = time.monotonic()
         if self.ui.isLaserMode():
             self.ui.drawLaser(msg, laser_id)
+
+    def callback_landmarks(self, msg):
+        self.ui.viewer_slamView.setPoints(point_cloud2.read_points_numpy(msg, field_names=("x", "y", "z"), skip_nans=True))
+
+    def callback_slamPose(self, msg):
+        pose = msg.pose.pose
+        yaw  = -quaternion_to_yaw(pose.orientation)   # quaternion_to_yaw 回傳順時針為正，這裡要逆時針為正
+        self.ui.viewer_slamView.setPose(pose.position.x, pose.position.y, yaw,
+                                        msg.header.stamp.sec + msg.header.stamp.nanosec*1e-9)
 
     def update_info(self):
         # map
@@ -895,6 +909,11 @@ class UIController(Node, QMainWindow):
         self.ui.system_log_browser.append(f"[{current_time}]:loadSet")
 
     def viewer_mapFind(self, button, name):
+        if self.ui.isSlamMap():   # 原本的地圖被蓋住，不要捲動它
+            if name=="car":
+                self.ui.viewer_slamView.centerRobot()
+            return
+
         if name=="car":
             dx = self.odom_x
             dy = self.odom_y
@@ -992,7 +1011,7 @@ class UIController(Node, QMainWindow):
         rclpy.spin_once(self, timeout_sec=0.1)
         # spin_once 一次只處理一則訊息；把其他 topic 已到的訊息也處理掉，
         # 否則加上雷射後鏡頭、odom 的更新會變慢
-        for _ in range(7):
+        for _ in range(9):
             rclpy.spin_once(self, timeout_sec=0)
 
     def show_log(self, msg):

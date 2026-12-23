@@ -23,6 +23,7 @@ import os
 import cv2
 
 from .laser_view import LaserView, LASERS, scan_to_robot
+from .slam_view import SlamView
 
 
 NUM_CAR    =    10
@@ -743,7 +744,7 @@ class Ui_MainWindow(object):
         self.viewerMap_world_button.setObjectName("styleGroup1")
         self.viewerMap_world_button.setIcon(icon_world)
         self.viewerMap_world_button.setProperty("state","default")
-        self.viewerMap_world_button.clicked.connect(lambda: self.toggleButtonStyle(self.viewerMap_world_button))
+        self.viewerMap_world_button.clicked.connect(self.clickWorldButton)
 
         icon_measure = QtGui.QIcon()
         icon_measure.addPixmap(QtGui.QPixmap(os.path.join(icons_dir, "ruler.svg")), QtGui.QIcon.Normal, QtGui.QIcon.Off)
@@ -883,6 +884,11 @@ class Ui_MainWindow(object):
         self.scrollArea.setVerticalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOn)
         self.scrollArea.setHorizontalScrollBarPolicy(QtCore.Qt.ScrollBarAlwaysOn)
         self.scrollArea.resize(self.min_mapWidth, self.min_mapHeight)
+
+        # cuVSLAM 2D 地圖：蓋在 scrollArea 上，由 viewerMap_world_button 切換
+        self.viewer_slamView = SlamView(self.viewer_map_frame)
+        self.viewer_slamView.setGeometry(self.scrollArea.geometry())
+        self.viewer_slamView.hide()
 
         self.qmap_car=QtGui.QPixmap(os.path.join(icons_dir, "arrow-right.svg"))
         
@@ -1644,7 +1650,6 @@ class Ui_MainWindow(object):
         self.system_log_label.setText(_translate("MainWindow", "System log"))
     
     def setDefault(self, MainWindow):
-        self.viewerMap_world_button.click()
         self.viewerSensor_camera_button.click()
         self.remoteControl_byKB_button.click()
         self.remoteControl_byUI_button.click()
@@ -1692,6 +1697,14 @@ class Ui_MainWindow(object):
         self.command_panel = panel
         self.behavior_large_frame.setVisible(panel is self.behavior_large_frame)
         self.slam_large_frame.setVisible(panel is self.slam_large_frame)
+
+    def isSlamMap(self):
+        return self.viewerMap_world_button.property("state") == "true"
+
+    def clickWorldButton(self):
+        # 按下：顯示 cuVSLAM 2D 地圖；再按一次：回到原本的地圖
+        self.toggleButtonStyle(self.viewerMap_world_button)
+        self.viewer_slamView.setVisible(self.isSlamMap())
 
     def isLaserMode(self):
         return self.viewerSensor_laser_button.property("state") == "true"
@@ -1873,6 +1886,10 @@ class Ui_MainWindow(object):
         #self.resize(rotated_pixmap.size().width() + 20, rotated_pixmap.size().height() + 20)
 
     def viewer_mapZoom(self, button, name):
+        if self.isSlamMap():
+            self.viewer_slamView.zoom(1.2 if name=="zoomIn" else 1/1.2)
+            return
+
         dw   = self.viewer_mapDrawer.width()
         dh   = self.viewer_mapDrawer.height()
 
