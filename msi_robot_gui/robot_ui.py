@@ -44,7 +44,8 @@ from cv_bridge            import CvBridge
 
 from .submodule.UI_window import Ui_MainWindow
 from .submodule.laser_view import LASERS
-from .submodule.slam_view import LANDMARKS_TOPIC, POSE_TOPIC
+from .submodule.slam_view import LANDMARKS_TOPIC, POSE_TOPIC, SlamSettingDialog
+from .submodule import robot_config
 #from omni.isaac.sensor import Camera
 
 
@@ -176,6 +177,11 @@ class UIController(Node, QMainWindow):
     def __init__(self):
         super().__init__('ui_controller')
         QMainWindow.__init__(self)
+
+        # 機器參數設定檔 (~/.config/msi_robot_gui/robot_config.yaml)，每次啟動讀取
+        for level, text in robot_config.load():
+            (self.get_logger().warn if level == "warn" else self.get_logger().info)(text)
+        self.odom_motion = robot_config.MotionEstimator()   # 由 /odom 判斷前進/後退 (車燈)
 
         # self.ui2 = Ui_MainWindow()
 
@@ -341,6 +347,9 @@ class UIController(Node, QMainWindow):
         self.ui.moveToTarget_assign_button.clicked.connect(self.set_pf_command)
         # Behavior command
         self.ui.behavior_1_button.clicked.connect(self.stop_segment_command)
+        # Sensor detect - setting (Map viewer 點雲高度)
+        self.slam_setting_dialog = None
+        self.ui.sensorTest_setting.clicked.connect(self.show_slam_setting)
 
         # Wheel control
         self.key_command = -100000
@@ -394,6 +403,16 @@ class UIController(Node, QMainWindow):
         self.odom_x = round(msg.pose.pose.position.x, 2)
         self.odom_y = round(msg.pose.pose.position.y, 2)
         self.odom_a = round(quaternion_to_yaw(msg.pose.pose.orientation), 2)
+
+        # Map viewer：真實軌跡 (quaternion_to_yaw 回傳順時針為正，這裡要逆時針為正)
+        stamp = msg.header.stamp.sec + msg.header.stamp.nanosec*1e-9
+        yaw_ccw = -quaternion_to_yaw(msg.pose.pose.orientation)
+        self.ui.viewer_slamView.setTruthPose(msg.pose.pose.position.x, msg.pose.pose.position.y, yaw_ccw, stamp)
+
+        # 前進/後退 -> 地圖與雷射畫面上的車燈
+        motion = self.odom_motion.update(msg.pose.pose.position.x, msg.pose.pose.position.y, yaw_ccw, stamp)
+        self.ui.viewerLaser_0_frame.setMotion(motion)
+        self.ui.viewerLaser_1_frame.setMotion(motion)
 
         self.World2Map(self.odom_x, self.odom_y)
         self.slamMap_x = self.transMap_x
@@ -465,6 +484,25 @@ class UIController(Node, QMainWindow):
         if self.ui.isLaserMode():
             self.ui.drawLaser(msg, laser_id)
 
+    def show_slam_setting(self):
+        """sensorTest_setting：開啟 Map viewer 設定小視窗；視窗開著時再按一次則關閉。"""
+        if self.slam_setting_dialog is not None and self.slam_setting_dialog.closedByClickJustNow():
+            return                 # 這次點擊在按下時已經把視窗關掉了，不要再打開 (= 再按一次就關閉)
+        self.get_logger().info("Open Map viewer setting")
+        if self.slam_setting_dialog is None:
+            self.slam_setting_dialog = SlamSettingDialog(self.ui.viewer_slamView, self)
+            # 放在設定按鈕左下方 (按鈕在畫面右上角)，避免被視窗管理員放到主視窗後面或畫面外
+            dlg, btn = self.slam_setting_dialog, self.ui.sensorTest_setting
+            dlg.adjustSize()
+            pos = btn.mapToGlobal(QtCore.QPoint(btn.width() - dlg.width(), btn.height() + 5))
+            screen = QApplication.desktop().availableGeometry(btn)
+            pos.setX(max(screen.left(), min(pos.x(), screen.right() - dlg.width())))
+            pos.setY(max(screen.top(), min(pos.y(), screen.bottom() - dlg.height())))
+            dlg.move(pos)
+        self.slam_setting_dialog.show()
+        self.slam_setting_dialog.raise_()
+        self.slam_setting_dialog.activateWindow()
+
     def callback_landmarks(self, msg):
         self.ui.viewer_slamView.setPoints(point_cloud2.read_points_numpy(msg, field_names=("x", "y", "z"), skip_nans=True))
 
@@ -476,7 +514,8 @@ class UIController(Node, QMainWindow):
 
     def update_info(self):
         # map
-        self.ui.movingButton(self.ui.robot_p[0], self.slamMap_x, self.slamMap_y, NormalDeg(RTOD(self.odom_a)))
+        self.ui.movingButton(self.ui.robot_p[0], self.slamMap_x, self.slamMap_y, NormalDeg(RTOD(self.odom_a)),
+                             self.odom_motion.motion)
 
 
         # car_info

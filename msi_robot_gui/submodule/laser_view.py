@@ -10,6 +10,8 @@ import numpy as np
 from PyQt5 import QtCore, QtGui, QtWidgets
 from PyQt5.QtCore import Qt
 
+from .robot_config import draw_robot
+
 # 雷射在機器人座標的安裝位置 (x, y, yaw)，取自 C901_006.usd 的 front_lidar / back_lidar
 # 若 USD 內移動了雷射，這裡要一起改
 LASERS = {
@@ -17,8 +19,7 @@ LASERS = {
     1: {"name": "Rear", "topic": "/rear/scan", "mount": (-0.319, -0.202, -math.pi / 2), "color": "#2e8b2e"},
 }
 
-# 車身範圍 (x_min, x_max, y_min, y_max)
-ROBOT_BODY = (-0.40, 0.24, -0.30, 0.30)
+# 車身尺寸改由 robot_config.yaml 設定 (Length / Width / C2F / C2L)，原點 = 旋轉中心
 
 # 可選的顯示半徑與格線間距 (公尺)
 VIEW_RANGES = ((2.5, 0.5), (5.0, 1.0), (10.0, 2.0), (15.0, 5.0), (30.0, 5.0))
@@ -43,6 +44,12 @@ class LaserView(QtWidgets.QFrame):
         self.laser_ids = tuple(laser_ids)
         self.points = {}        # laser_id -> N x 2 (機器人座標)
         self.range_index = 0
+        self.motion = 0         # +1 前進、-1 後退、0 停止 (控制車燈)
+
+    def setMotion(self, motion):
+        if motion != self.motion:
+            self.motion = motion
+            self.update()
 
     def setLasers(self, laser_ids):
         self.laser_ids = tuple(laser_ids)
@@ -87,16 +94,12 @@ class LaserView(QtWidgets.QFrame):
         painter.drawLine(QtCore.QPointF(area.left(), cy), QtCore.QPointF(area.right(), cy))
         painter.drawLine(QtCore.QPointF(cx, area.top()), QtCore.QPointF(cx, area.bottom()))
 
-        # 車身，三角形指向前方
-        x_min, x_max, y_min, y_max = ROBOT_BODY
-        painter.setPen(QtGui.QPen(QtGui.QColor("#555555"), 1))
-        painter.setBrush(QtGui.QColor("#c8c8c8"))
-        painter.drawRect(QtCore.QRectF(cx - y_max * scale, cy - x_max * scale,
-                                       (y_max - y_min) * scale, (x_max - x_min) * scale))
-        painter.setBrush(QtGui.QColor("#555555"))
-        painter.drawPolygon(QtGui.QPolygonF([QtCore.QPointF(cx, cy - x_max * scale),
-                                             QtCore.QPointF(cx - 0.12 * scale, cy),
-                                             QtCore.QPointF(cx + 0.12 * scale, cy)]))
+        # 車身：畫面上方 = 車頭，所以旋轉 -90 度 (共用圖案的車頭朝 +x)
+        painter.save()
+        painter.translate(cx, cy)
+        painter.rotate(-90)
+        draw_robot(painter, scale, self.motion, min_length_px=12)
+        painter.restore()
 
         # 雷射點
         for laser_id in self.laser_ids:

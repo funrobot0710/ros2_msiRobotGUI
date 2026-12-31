@@ -24,6 +24,7 @@ import cv2
 
 from .laser_view import LaserView, LASERS, scan_to_robot
 from .slam_view import SlamView
+from .robot_config import robot_pixmap
 
 
 NUM_CAR    =    10
@@ -848,21 +849,29 @@ class Ui_MainWindow(object):
 
         self.min_mapWidth     =  480 # label show size
         self.min_mapHeight    =  445
-        self.real_mapWidth    = 1270 # real world unit::meter
-        self.real_mapHeight   = 1302
-        self.qimage = QImage(maps_dir+'/map_ChungHsing.png')
+        # 地圖圖片與實際尺寸：只有寬度是量測值，高度依圖片長寬比換算 (圖片沒有變形，每像素長寬相同)
+        #   map_ChungHsing_Fixed.png = 1512 x 1228 px -> 1270 m x 1031.46 m，0.83995 m/px
+        map_file = maps_dir + '/map_ChungHsing_Fixed.png'
+        self.qimage = QImage(map_file)
         if self.qimage.isNull():
-            raise FileNotFoundError(f"Cannot load map image: {maps_dir}/map_ChungHsing.png "
+            raise FileNotFoundError(f"Cannot load map image: {map_file} "
                                     "(rebuild msi_robot_gui so feather/ assets are installed)")
         self.viewer_mapWidth  = self.qimage.size().width()
         self.viewer_mapHeight = self.qimage.size().height()
+        self.real_mapWidth    = 1270.0 # real world unit::meter (量測值)
+        self.real_mapHeight   = self.real_mapWidth * self.viewer_mapHeight / self.viewer_mapWidth   # unit::meter (換算值)
         self.max_mapWidth     = self.viewer_mapWidth *3
         self.max_mapHeight    = self.viewer_mapHeight*3
         self.offset_mapWidth  = int(self.viewer_mapWidth /15)
         self.offset_mapHeight = int(self.viewer_mapHeight/15)
 
-        self.mapOrigin_x       = -round(self.viewer_mapWidth /2, 0)
-        self.mapOrigin_y       = -round(self.viewer_mapHeight/2, 0)
+        # 地圖原點 = 圖片左下角的世界座標 (unit::meter，同 ROS map yaml 的 origin)。
+        # 世界座標 (0, 0) 落在原圖的像素 (900, 497) (由左上角算起)：維持修正前實際使用的位置，
+        # 既有的目標點與路線不受影響。(修正前原點誤把像素當成公尺：-756 / -614)
+        WORLD_ZERO_PIXEL      = (900, 497)
+        resolution            = self.real_mapWidth / self.viewer_mapWidth
+        self.mapOrigin_x       = -WORLD_ZERO_PIXEL[0] * resolution
+        self.mapOrigin_y       = -(self.viewer_mapHeight - WORLD_ZERO_PIXEL[1]) * resolution
 
         self.viewer_map_frame = QtWidgets.QFrame(self.viewer_map_large_frame)
         self.viewer_map_frame.setGeometry(QtCore.QRect(5, 40, self.min_mapWidth, self.min_mapHeight)) # x,y,w,h
@@ -1072,6 +1081,17 @@ class Ui_MainWindow(object):
         self.sensorTest_label.setFont(font)
         self.sensorTest_label.setText("Sensor detect")
         self.sensorTest_label.setObjectName("sensorTest_label")
+
+        icon_setting = QtGui.QIcon()
+        icon_setting.addPixmap(QtGui.QPixmap(os.path.join(icons_dir, "settings.svg")), QtGui.QIcon.Normal, QtGui.QIcon.Off)
+
+        self.sensorTest_setting = QtWidgets.QPushButton(self.sensorTest_large_frame)
+        self.sensorTest_setting.setGeometry(QtCore.QRect(145, 5, 30, 30))
+        self.sensorTest_setting.setObjectName("sensorTest_setting")
+        self.sensorTest_setting.setObjectName("styleGroup1")
+        self.sensorTest_setting.setIcon(icon_setting)
+        self.sensorTest_setting.setIconSize(QSize(22,22))
+        self.sensorTest_setting.setProperty("state","default")
 
 
         self.sensorTest_01_button = QtWidgets.QPushButton(self.sensorTest_large_frame)
@@ -1656,7 +1676,8 @@ class Ui_MainWindow(object):
         #self.action_camera.trigger()
 
     def refreshMapInfo(self):
-        self.mapResolution     =  round(self.real_mapWidth   /self.viewer_mapWidth, 2)
+        # m/px，不四捨五入 (0.84 與 0.83995 的差距在地圖邊緣會累積成數公尺)
+        self.mapResolution     =  self.real_mapWidth / self.viewer_mapWidth
         # self.mapOrigin_x       = -round(self.viewer_mapWidth /2, 0)
         # self.mapOrigin_y       = -round(self.viewer_mapHeight/2, 0)
 
@@ -1863,22 +1884,24 @@ class Ui_MainWindow(object):
     def toggleButtonTest(self):
         print("tt")
 
-    def movingButton(self, button, x, y, deg):
+    def movingButton(self, button, x, y, deg, motion=0):
+        """把地圖上的機器人圖示移到 (x, y) 地圖像素，deg = 畫面角度 (順時針為正，0 = 車頭朝右)。
 
-        #print(str(deg))
+        圖示使用共用的機器人圖案 (robot_config.draw_robot)：依地圖解析度換算實際大小，
+        太小時至少 22 px；(x, y) 對齊圖示中的旋轉中心。motion: +1 前進、-1 後退、0 停止 (車燈)。
+        """
+        pixmap = robot_pixmap(1.0 / self.mapResolution, deg, motion, min_length_px=22)
+        icon_car = QtGui.QIcon()
+        icon_car.addPixmap(pixmap, QtGui.QIcon.Normal, QtGui.QIcon.Off)
+        icon_car.addPixmap(pixmap, QtGui.QIcon.Disabled, QtGui.QIcon.Off)
 
-        transform = QTransform().rotate(deg)
-        
-        # Apply the transformation to the original pixmap to get a new rotated pixmap
-        rotated_pixmap = self.qmap_car.transformed(transform, Qt.SmoothTransformation)
-
-        icon_car=QtGui.QIcon()
-        icon_car.addPixmap(rotated_pixmap, QtGui.QIcon.Normal, QtGui.QIcon.Off)
-
-        # Set the rotated pixmap to the QLabel
+        side = pixmap.width()
+        if button.width() != side:
+            button.setStyleSheet("background: transparent; border: 0px;")
+            button.resize(side, side)
+            button.setIconSize(QSize(side, side))
         button.setIcon(icon_car)
-        
-        button.move(x, y)
+        button.move(int(round(x - side / 2)), int(round(y - side / 2)))
         button.show()
         #button.show()
     

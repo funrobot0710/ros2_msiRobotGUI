@@ -1,0 +1,23 @@
+# msi_robot_gui robot parameters
+#
+# The GUI reads this file (src/ros2_msiRobotGUI/robot_config.yaml) every time it starts.
+# After editing, restart the GUI; no rebuild is needed.
+# Set the environment variable MSI_ROBOT_CONFIG to use a different file.
+#
+# Rules:
+#   Lengths are in meters and must be > 0.0 and <= 2.5.
+#   StepGradient is in degrees and must be > 0 and < 90.
+#   The rotation center must lie inside the body: C2F < Length, C2L < Width, C2T <= Height.
+#   Invalid or missing values fall back to the defaults, with a warning in the terminal.
+#
+# Frame: rotation center = robot origin (base_link), +X = forward, +Y = left, +Z = up.
+
+Length: 0.62        # unit::m, length (front to back)
+Width: 0.58         # unit::m, width (left to right)
+Height: 0.40        # unit::m, height
+C2F: 0.23           # unit::m, center to the front
+C2L: 0.29           # unit::m, center to the left
+C2T: 0.30           # unit::m, center to the top
+StepHeight: 0.15    # unit::m, step height
+StepGradient: 10    # unit::degree, Slope of the ground
+Cliff: 0.10         # unit::m, Depth of a hole in the ground
