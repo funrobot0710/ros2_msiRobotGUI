@@ -72,7 +72,7 @@ def config_path():
         return os.path.expanduser(path)
     for path in _source_candidates():
         if os.path.isfile(path):
-            return os.path.normpath(path)
+            return os.path.realpath(path)     # 不能用 normpath：路徑經過 symlink (build/) 時，".." 會被算錯
     raise FileNotFoundError(f"找不到 {REPO_NAME}/{CONFIG_NAME} (也可用環境變數 {ENV_VAR} 指定)")
 
 

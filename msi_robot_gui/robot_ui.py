@@ -13,7 +13,7 @@ import numpy
 import cv2
 
 from rclpy.node           import Node
-from rclpy.qos            import qos_profile_default, qos_profile_sensor_data
+from rclpy.qos            import qos_profile_default, qos_profile_sensor_data, ReliabilityPolicy
 from rclpy.action         import ActionClient
 from rclpy.signals        import SignalHandlerOptions
 
@@ -40,12 +40,13 @@ from PyQt5.QtWidgets      import QApplication, QMainWindow, QTextEdit
 from nav_msgs.msg         import Odometry
 from sensor_msgs.msg      import Image, LaserScan, PointCloud2
 from sensor_msgs_py       import point_cloud2
-from cv_bridge            import CvBridge
+from cv_bridge            import CvBridge, CvBridgeError
 
 from .submodule.UI_window import Ui_MainWindow
 from .submodule.laser_view import LASERS
+from .submodule.drone_panel import DronePanel
 from .submodule.slam_view import LANDMARKS_TOPIC, POSE_TOPIC, SlamSettingDialog
-from .submodule import robot_config
+from .submodule import robot_config, map_capture
 #from omni.isaac.sensor import Camera
 
 
@@ -64,6 +65,18 @@ TASK_ACTION_NAME = '/msi_algorithm/task'   # served by msi_robot_behavior/algori
 UPDATE_WARNING_SEC = 2.0   # s, odometry/camera/laser not updated for longer than this: orange
 UPDATE_DANGER_SEC  = 5.0   # s, odometry/camera/laser not updated for longer than this: red
 STATUS_COLOR = {"safe": "green", "warning": "#fcae1e", "danger": "#fa4949", "off": "#646262"}
+# 三個鏡頭畫面 (上、中、下) 啟動時訂閱的 topic；在畫面上點選 topic 後改為只訂閱所選的那一個
+# 無人機 (Isaac drone_ros2.py)：上 = 前方，中 = 下方，後方共用 /rear
+CAMERA_DEFAULT_TOPICS = (
+    ("/front_left/color/image_raw",  "/front/color/image_raw"),
+    ("/front_right/color/image_raw", "/down/color/image_raw"),
+    ("/rear/color/image_raw",),
+)
+# 無人機操作視窗的最大速度，與 Isaac 的 drone_ros2.py 相同
+DRONE_LIMIT_HORIZONTAL = 2.0   # m/s
+DRONE_LIMIT_VERTICAL   = 1.0   # m/s
+DRONE_LIMIT_TURN       = 2.0   # rad/s
+
 ICON_SIZE = 15   # px, size of a normal target/assign icon (small path icons are 8 px)
 
 def RTOD(radian):
@@ -180,7 +193,10 @@ class UIController(Node, QMainWindow):
 
         # 機器參數設定檔 (~/.config/msi_robot_gui/robot_config.yaml)，每次啟動讀取
         for level, text in robot_config.load():
-            (self.get_logger().warn if level == "warn" else self.get_logger().info)(text)
+            if level == "warn":
+                self.get_logger().warn(text)
+            else:
+                self.get_logger().info(text)
         self.odom_motion = robot_config.MotionEstimator()   # 由 /odom 判斷前進/後退 (車燈)
 
         # self.ui2 = Ui_MainWindow()
@@ -207,6 +223,8 @@ class UIController(Node, QMainWindow):
 
         self.cur_drive_linear  = 0.0
         self.cur_drive_angular = 0.0
+        self.cur_drive_lateral  = 0.0   # 左移為正，只有無人機使用
+        self.cur_drive_vertical = 0.0   # 上升為正，只有無人機使用
 
         # should come from configure setting
         # self.cfg_maximum_linear  = self.get_parameter('cfg_maximum_linear').get_parameter_value()
@@ -291,14 +309,21 @@ class UIController(Node, QMainWindow):
         self.status_timer = QTimer(self)
         self.status_timer.timeout.connect(self.update_odom_status)
         self.status_timer.timeout.connect(self.update_sensor_status)
+        self.status_timer.timeout.connect(self.update_drone_panel)
         self.status_timer.start(200)
 
         # callback
         self.log_subscriber      = self.create_subscription(String, '/log_publisher', self.log_callback, 10)
         self.odometry_subscriber = self.create_subscription(Odometry, '/odom', self.callback_odometry, 10)
-        self.image0_subscriber   = self.create_subscription(Image, '/front_left/color/image_raw', self.callback_image0, 10)
-        self.image1_subscriber   = self.create_subscription(Image, '/front_right/color/image_raw', self.callback_image1, 10)
-        self.image2_subscriber   = self.create_subscription(Image, '/rear/color/image_raw', self.callback_image2, 10)
+        self.camera_subscribers  = [[], [], []]
+        self.camera_topics       = [None, None, None]   # 各畫面目前顯示的 topic，None = 尚未顯示
+        self.camera_error_topics = set()                # 已回報過格式錯誤的 topic，避免重複洗版
+        for frame_id, topics in enumerate(CAMERA_DEFAULT_TOPICS):
+            for topic in topics:
+                self.subscribe_camera(frame_id, topic, 10)
+        for frame_id, frame in enumerate((self.ui.viewerCamera_0_frame, self.ui.viewerCamera_1_frame, self.ui.viewerCamera_2_frame)):
+            frame.setCursor(Qt.PointingHandCursor)
+            frame.mousePressEvent = lambda event, i=frame_id: self.show_camera_topics(event, i)
         self.laser0_subscriber   = self.create_subscription(LaserScan, LASERS[0]["topic"], lambda msg: self.callback_laser(msg, 0), qos_profile_sensor_data)
         self.laser1_subscriber   = self.create_subscription(LaserScan, LASERS[1]["topic"], lambda msg: self.callback_laser(msg, 1), qos_profile_sensor_data)
         # 沒顯示 SLAM 地圖時也持續接收，切換過去才有完整的軌跡
@@ -345,11 +370,17 @@ class UIController(Node, QMainWindow):
         # Pose control
         self.ui.moveToTarget_set_button.clicked.connect(self.set_m2t_command)
         self.ui.moveToTarget_assign_button.clicked.connect(self.set_pf_command)
+        self.drone_panel = None
+        self.ui.moveToTarget_drone_button.clicked.connect(self.show_drone_panel)
         # Behavior command
         self.ui.behavior_1_button.clicked.connect(self.stop_segment_command)
         # Sensor detect - setting (Map viewer 點雲高度)
         self.slam_setting_dialog = None
         self.ui.sensorTest_setting.clicked.connect(self.show_slam_setting)
+
+        # SLAM - Get map
+        self.get_map_dialog = None
+        self.ui.slam_getMap_button.clicked.connect(self.show_get_map)
 
         # Wheel control
         self.key_command = -100000
@@ -439,45 +470,73 @@ class UIController(Node, QMainWindow):
             self.ui.viewerMap_findCar_button.click()
             self.is_locate = True
 
-    # from sensor_msgs.msg import Image
-    def callback_image0(self, msg):
-        self.image_update_time[0] = time.monotonic()
-        sensor_mode = self.ui.viewerSensor_camera_button.property("state")
-        if sensor_mode != "true":
+    # ---- 鏡頭畫面 ----
+    def subscribe_camera(self, frame_id, topic, qos):
+        self.camera_subscribers[frame_id].append(self.create_subscription(
+            Image, topic, lambda msg: self.callback_image(msg, frame_id, topic), qos))
+
+    def show_camera_topics(self, event, frame_id):
+        """在鏡頭畫面上按左鍵：列出所有 image_raw topic。
+
+        粉紅 (置頂) = 這個畫面正在顯示，灰 = 其他畫面正在顯示，藍 = 未顯示。
+        """
+        if event.button() != Qt.LeftButton:
+            return
+        topics = sorted(name for name, types in self.get_topic_names_and_types()
+                        if name.endswith("image_raw") and "sensor_msgs/msg/Image" in types)
+        current = self.camera_topics[frame_id]
+        topics.sort(key=lambda topic: topic != current)     # 正在顯示的置頂，其餘維持字母順序
+        items = [(topic, "current" if topic == current else "shown" if topic in self.camera_topics else "free",
+                  self.count_publishers(topic) > 0) for topic in topics]
+        self.ui.showCameraTopicMenu(event.globalPos(), items, lambda topic: self.select_camera_topic(frame_id, topic))
+
+    def select_camera_topic(self, frame_id, topic):
+        """frame_id 的畫面改為顯示 topic。"""
+        for subscriber in self.camera_subscribers[frame_id]:
+            self.destroy_subscription(subscriber)
+        self.camera_subscribers[frame_id] = []
+        self.camera_topics[frame_id]      = None    # 收到並畫出影像後才算顯示中
+        self.camera_error_topics.discard(topic)
+        self.image_update_time[frame_id]  = None
+        self.ui.clearCamera(frame_id)
+        # 有 best effort 的發布者時，reliable 的訂閱會收不到影像
+        publishers  = self.get_publishers_info_by_topic(topic)
+        best_effort = any(p.qos_profile.reliability == ReliabilityPolicy.BEST_EFFORT for p in publishers)
+        self.subscribe_camera(frame_id, topic, qos_profile_sensor_data if best_effort else 10)
+        # 鏡頭按鈕沒開時不會更新畫面
+        if self.ui.viewerSensor_camera_button.property("state") != "true":
+            self.ui.clickCameraButton()
+        self.update_sensor_status()
+
+    def image_to_rgb(self, msg):
+        if msg.encoding in ("rgb8", "8UC3"):
+            return self.cv_bridge.imgmsg_to_cv2(msg, desired_encoding="passthrough")
+        if msg.encoding in ("16UC1", "mono16", "32FC1", "8UC1"):
+            # 深度等單通道影像：依目前畫面的最小、最大值轉成灰階，無效值 (0、nan、inf) 為黑色
+            image = self.cv_bridge.imgmsg_to_cv2(msg, desired_encoding="passthrough").astype(numpy.float32)
+            valid = numpy.isfinite(image) & (image > 0)
+            gray  = numpy.zeros(image.shape, numpy.uint8)
+            if valid.any():
+                low, high   = image[valid].min(), image[valid].max()
+                gray[valid] = 55 + 200 * (image[valid] - low) / max(high - low, 1e-6)
+            return cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
+        return self.cv_bridge.imgmsg_to_cv2(msg, desired_encoding="rgb8")
+
+    def callback_image(self, msg, frame_id, topic):
+        self.image_update_time[frame_id] = time.monotonic()
+        if self.ui.viewerSensor_camera_button.property("state") != "true":
             return
 
         try:
-            current_image = self.cv_bridge.imgmsg_to_cv2(msg, desired_encoding="passthrough")
-        except CvBridgeError as e:
-            print(e)
-
-        self.ui.drawImage(current_image, 0)
-
-    def callback_image1(self, msg):
-        self.image_update_time[1] = time.monotonic()
-        sensor_mode = self.ui.viewerSensor_camera_button.property("state")
-        if sensor_mode != "true":
+            current_image = self.image_to_rgb(msg)
+        except (CvBridgeError, cv2.error, ValueError) as e:
+            if topic not in self.camera_error_topics:
+                self.camera_error_topics.add(topic)
+                self.show_log(f"無法顯示 {topic} ({msg.encoding})：{e}")
             return
 
-        try:
-            current_image = self.cv_bridge.imgmsg_to_cv2(msg, desired_encoding="passthrough")
-        except CvBridgeError as e:
-            print(e)
-
-        self.ui.drawImage(current_image, 1)
-
-    def callback_image2(self, msg):
-        self.image_update_time[2] = time.monotonic()
-        sensor_mode = self.ui.viewerSensor_camera_button.property("state")
-        if sensor_mode != "true":
-            return
-
-        try:
-            current_image = self.cv_bridge.imgmsg_to_cv2(msg, desired_encoding="passthrough")
-        except CvBridgeError as e:
-            print(e)
-
-        self.ui.drawImage(current_image, 2)
+        self.camera_topics[frame_id] = topic
+        self.ui.drawImage(current_image, frame_id)
 
     def callback_laser(self, msg, laser_id):
         self.laser_update_time[laser_id] = time.monotonic()
@@ -502,6 +561,45 @@ class UIController(Node, QMainWindow):
         self.slam_setting_dialog.show()
         self.slam_setting_dialog.raise_()
         self.slam_setting_dialog.activateWindow()
+
+    def show_get_map(self):
+        """Get map：輸入地名與寬度，從 OpenStreetMap 擷取地圖。"""
+        if self.get_map_dialog is None:
+            self.get_map_dialog = map_capture.GetMapDialog(self)
+            self.get_map_dialog.captured.connect(self.apply_captured_map)
+        self.get_map_dialog.show()
+        self.get_map_dialog.raise_()
+        self.get_map_dialog.activateWindow()
+
+    def apply_captured_map(self, info):
+        """顯示擷取的地圖並設為下次啟動的預設。目標與路徑的世界座標不變，只重算圖示位置。"""
+        icons  = self.ui.target_p[:self.target_n+1] + self.ui.assign_p[:self.assign_n+1]
+        points = [(b, b.x()*self.mapScale + self.ui.mapOrigin_x,
+                      (self.mapHeight - b.y())*self.mapScale + self.ui.mapOrigin_y) for b in icons]
+        try:
+            self.ui.changeMap(info)
+        except FileNotFoundError as e:
+            self.m2t_log(f"Error: {e}")
+            return
+        for button, wx, wy in points:
+            self.World2Map(wx, wy)
+            button.move(int(self.transMap_x), int(self.transMap_y))
+        self.mapScale = self.ui.mapResolution
+        self.mapWidth = self.ui.viewer_mapWidth
+        self.mapHeight= self.ui.viewer_mapHeight
+
+        self.World2Map(self.odom_x, self.odom_y)
+        self.slamMap_x = self.transMap_x
+        self.slamMap_y = self.transMap_y
+        self.update_info()
+        QTimer.singleShot(0, self.ui.viewerMap_findCar_button.click)   # 等捲動範圍更新後再移到機器人
+
+        self.m2t_log(f"Get map: {info['address']} ({info['lat']:.6f}, {info['lon']:.6f}) "
+                     f"寬 {info['width_m']:g} m, {self.ui.mapResolution:.3f} m/px")
+        try:
+            map_capture.save_current(info)
+        except OSError as e:
+            self.m2t_log(f"Error: 地圖已顯示，但無法設為預設 ({e})")
 
     def callback_landmarks(self, msg):
         self.ui.viewer_slamView.setPoints(point_cloud2.read_points_numpy(msg, field_names=("x", "y", "z"), skip_nans=True))
@@ -668,6 +766,8 @@ class UIController(Node, QMainWindow):
         self.ui.infoR2G_value.setText(str(round(fb.distance, 2)))
         self.cur_drive_linear  = round(fb.linear, 2)
         self.cur_drive_angular = round(fb.angular, 2)
+        self.cur_drive_lateral  = 0.0    # behavior 送出的 cmd_vel 沒有平移與升降
+        self.cur_drive_vertical = 0.0
         if 0 <= fb.current_index < len(self.m2t_slots):
             self.m2t_advance_to(self.m2t_slots[fb.current_index])
 
@@ -905,15 +1005,15 @@ class UIController(Node, QMainWindow):
 
     def nav3_function(self, button):
         tmpStr = String()
+        current_time = QTime.currentTime().toString("hh:mm:ss")
         if button==self.ui.menu_help_button:
-            current_time = QTime.currentTime().toString("hh:mm:ss")
             self.ui.system_log_browser.append(f"[{current_time}]:GUI_Ver.{GUI_VERISON}")
-
         elif button==self.ui.menu_info_button:
             print("--- Nav3 information ---")
-
-            tmpStr.data   ="   map_resolution  :"+str(self.ui.mapResolution)+", zoom:"+str(self.ui.mapZoom)
+            self.ui.system_log_browser.append(f"[{current_time}]:MapInfo")
+            tmpStr.data   ="   map_resolution  :"+str(self.ui.mapResolution)+",a zoom:"+str(self.ui.mapZoom)
             print(tmpStr.data)
+            self.ui.system_log_browser.append(f"[{current_time}]:{tmpStr.data}")
             print(Size2Str("   map_orgin     ", self.ui.mapOrigin_x, self.ui.mapOrigin_y))
             print(Size2Str("   map_size      ", self.ui.viewer_mapWidth, self.ui.viewer_mapHeight))
             print(Size2Str("   max_offset    ", self.ui.offset_mapWidth, self.ui.offset_mapHeight))
@@ -1110,17 +1210,7 @@ class UIController(Node, QMainWindow):
             self.cur_drive_linear -= self.inc_drive_linear
             self.cur_drive_angular-= self.inc_drive_angular
         else:
-            self.cur_drive_linear  = 0.0
-            self.cur_drive_angular = 0.0
-            self.is_active = False
-            self.cancel_m2t_goal()   # stop the C++ MoveTo behavior
-            self.ui.moveToTarget_label.setText("Move to target")
-
-            for i in range(0, self.ui.getLimitTarget()):
-                self.ui.target_p[i].hide()
-            
-            self.target_i = -1
-            self.target_n = -1
+            self.stop_drive()
 
         if command_mode == "true": # ctrl by UI
             self.chassis_control() # 直接控制ros2節點
@@ -1140,6 +1230,84 @@ class UIController(Node, QMainWindow):
         current_time = QTime.currentTime().toString("hh:mm:ss")
         cur_av_degree= round(self.cur_drive_angular,1)
         self.ui.system_log_browser.append(f"[{current_time}]:lv:{self.cur_drive_linear} av:{self.cur_drive_angular} ({cur_av_degree})")
+
+    def stop_drive(self):
+        """速度歸零並取消進行中的任務 (不送出 cmd_vel)。"""
+        self.cur_drive_lateral  = 0.0
+        self.cur_drive_vertical = 0.0
+        self.cur_drive_linear  = 0.0
+        self.cur_drive_angular = 0.0
+        self.is_active = False
+        self.cancel_m2t_goal()   # stop the C++ MoveTo behavior
+        self.ui.moveToTarget_label.setText("Move to target")
+
+        for i in range(0, self.ui.getLimitTarget()):
+            self.ui.target_p[i].hide()
+            
+        self.target_i = -1
+        self.target_n = -1
+
+    # Drone：雙九宮格操作視窗
+    def show_drone_panel(self):
+        """Drone 按鈕：開啟操作視窗，再按一次則關閉。"""
+        if self.drone_panel is None:
+            self.drone_panel = DronePanel(self)
+            self.drone_panel.moved.connect(self.drone_move)
+            self.drone_panel.stopped.connect(self.drone_stop)
+            self.drone_panel.closed.connect(self.drone_panel_closed)
+            # 放在按鈕右側，不遮住左邊的控制面板
+            dlg, btn = self.drone_panel, self.ui.moveToTarget_drone_button
+            dlg.adjustSize()
+            pos = btn.mapToGlobal(QtCore.QPoint(btn.width() + 15, 0))
+            screen = QApplication.desktop().availableGeometry(btn)
+            pos.setX(max(screen.left(), min(pos.x(), screen.right() - dlg.width())))
+            pos.setY(max(screen.top(), min(pos.y(), screen.bottom() - dlg.height())))
+            dlg.move(pos)
+        elif self.drone_panel.isVisible():
+            self.drone_panel.hide()
+            return
+        self.drone_panel.show()
+        self.drone_panel.raise_()
+        self.drone_panel.activateWindow()
+
+    def drone_move(self, forward, left, up, turn):
+        """每按一次增加一格速度，增量與 Remote control 共用 Inc 的 lv / av。"""
+        try:
+            inc_lv = float(self.ui.remoteControl_incLvValue.toPlainText().strip())
+            inc_av = float(self.ui.remoteControl_incAvValue.toPlainText().strip())
+        except ValueError:
+            self.show_log("Error: Invalid inc value")
+            return
+
+        def step(value, direction, inc, limit):
+            return round(max(-limit, min(limit, value + direction * inc)), 2)
+
+        self.cur_command = "Remote"
+        self.cur_name    = self.Cmd2Str()
+        self.cur_drive_linear   = step(self.cur_drive_linear,   forward, inc_lv, DRONE_LIMIT_HORIZONTAL)
+        self.cur_drive_lateral  = step(self.cur_drive_lateral,  left,    inc_lv, DRONE_LIMIT_HORIZONTAL)
+        self.cur_drive_vertical = step(self.cur_drive_vertical, up,      inc_lv, DRONE_LIMIT_VERTICAL)
+        self.cur_drive_angular  = step(self.cur_drive_angular,  turn,    inc_av, DRONE_LIMIT_TURN)
+        self.drone_publish()
+
+    def drone_stop(self):
+        self.stop_drive()
+        self.drone_publish()
+
+    def drone_panel_closed(self):
+        # 關閉視窗後沒有按鍵可以停止升降與平移，所以先停下來
+        if self.cur_drive_lateral != 0.0 or self.cur_drive_vertical != 0.0:
+            self.drone_stop()
+
+    def drone_publish(self):
+        self.subCtrl_TeleopTwist()     # 無人機一律使用 cmd_vel，不受 A/T 按鈕影響
+        self.show_log(f"drone x:{self.cur_drive_linear} y:{self.cur_drive_lateral} "
+                      f"z:{self.cur_drive_vertical} av:{self.cur_drive_angular}")
+
+    def update_drone_panel(self):
+        if self.drone_panel is not None and self.drone_panel.isVisible():
+            self.drone_panel.showSpeed(self.cur_drive_linear, self.cur_drive_lateral,
+                                       self.cur_drive_vertical, self.cur_drive_angular)
 
     # 直接控制ros2節點
     def chassis_control(self):
@@ -1185,8 +1353,8 @@ class UIController(Node, QMainWindow):
 
         twist = Twist()
         twist.linear.x  = self.cur_drive_linear
-        twist.linear.y  = 0.0
-        twist.linear.z  = 0.0
+        twist.linear.y  = self.cur_drive_lateral
+        twist.linear.z  = self.cur_drive_vertical
         twist.angular.x = 0.0;
         twist.angular.y = 0.0;
         twist.angular.z = self.cur_drive_angular

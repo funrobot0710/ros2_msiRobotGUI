@@ -25,6 +25,7 @@ import cv2
 from .laser_view import LaserView, LASERS, scan_to_robot
 from .slam_view import SlamView
 from .robot_config import robot_pixmap
+from . import map_capture
 
 
 NUM_CAR    =    10
@@ -135,7 +136,6 @@ class Ui_MainWindow(object):
 
         current_dir = os.path.dirname(os.path.realpath(__file__))
         icons_dir = os.path.join(current_dir, 'feather/icons')
-        maps_dir = os.path.join(current_dir, 'feather/maps')
 
         self.mapZoom      =  0
         self.mapResolution= -1.0
@@ -514,6 +514,12 @@ class Ui_MainWindow(object):
         self.moveToTarget_assign_button.setObjectName("moveToTarget_assign_button")
         self.moveToTarget_assign_button.setObjectName("styleGroup5")
 
+        # 開啟無人機的雙九宮格操作視窗 (drone_panel.py)
+        self.moveToTarget_drone_button = QtWidgets.QPushButton(self.moveToTarget_frame)
+        self.moveToTarget_drone_button.setGeometry(QtCore.QRect(145, 110, 90, 30))
+        self.moveToTarget_drone_button.setText("Drone")
+        self.moveToTarget_drone_button.setObjectName("styleGroup5")
+
 
         # Remote control
         self.remoteControl_frame = QtWidgets.QFrame(self.setting_largeframe)
@@ -849,29 +855,8 @@ class Ui_MainWindow(object):
 
         self.min_mapWidth     =  480 # label show size
         self.min_mapHeight    =  445
-        # 地圖圖片與實際尺寸：只有寬度是量測值，高度依圖片長寬比換算 (圖片沒有變形，每像素長寬相同)
-        #   map_ChungHsing_Fixed.png = 1512 x 1228 px -> 1270 m x 1031.46 m，0.83995 m/px
-        map_file = maps_dir + '/map_ChungHsing_Fixed.png'
-        self.qimage = QImage(map_file)
-        if self.qimage.isNull():
-            raise FileNotFoundError(f"Cannot load map image: {map_file} "
-                                    "(rebuild msi_robot_gui so feather/ assets are installed)")
-        self.viewer_mapWidth  = self.qimage.size().width()
-        self.viewer_mapHeight = self.qimage.size().height()
-        self.real_mapWidth    = 1270.0 # real world unit::meter (量測值)
-        self.real_mapHeight   = self.real_mapWidth * self.viewer_mapHeight / self.viewer_mapWidth   # unit::meter (換算值)
-        self.max_mapWidth     = self.viewer_mapWidth *3
-        self.max_mapHeight    = self.viewer_mapHeight*3
-        self.offset_mapWidth  = int(self.viewer_mapWidth /15)
-        self.offset_mapHeight = int(self.viewer_mapHeight/15)
-
-        # 地圖原點 = 圖片左下角的世界座標 (unit::meter，同 ROS map yaml 的 origin)。
-        # 世界座標 (0, 0) 落在原圖的像素 (900, 497) (由左上角算起)：維持修正前實際使用的位置，
-        # 既有的目標點與路線不受影響。(修正前原點誤把像素當成公尺：-756 / -614)
-        WORLD_ZERO_PIXEL      = (900, 497)
-        resolution            = self.real_mapWidth / self.viewer_mapWidth
-        self.mapOrigin_x       = -WORLD_ZERO_PIXEL[0] * resolution
-        self.mapOrigin_y       = -(self.viewer_mapHeight - WORLD_ZERO_PIXEL[1]) * resolution
+        # 預設地圖：上次用 Get map 擷取的地圖，沒有時使用內建地圖 (見 map_capture.py)
+        self.setMapImage(map_capture.load_current())
 
         self.viewer_map_frame = QtWidgets.QFrame(self.viewer_map_large_frame)
         self.viewer_map_frame.setGeometry(QtCore.QRect(5, 40, self.min_mapWidth, self.min_mapHeight)) # x,y,w,h
@@ -1604,6 +1589,11 @@ class Ui_MainWindow(object):
         self.slam_save_button.setText("Save")
         self.slam_save_button.setObjectName("slam_save_button")
 
+        self.slam_getMap_button = QtWidgets.QPushButton(self.slam_large_frame)
+        self.slam_getMap_button.setGeometry(QtCore.QRect(10, 127, 80, 23))
+        self.slam_getMap_button.setText("Get map")
+        self.slam_getMap_button.setObjectName("slam_getMap_button")
+
         self.slam_relocate_button = QtWidgets.QPushButton(self.slam_large_frame)
         self.slam_relocate_button.setGeometry(QtCore.QRect(95, 40, 80, 23))
         self.slam_relocate_button.setText("Relocate")
@@ -1621,7 +1611,7 @@ class Ui_MainWindow(object):
 
         slam_font = self.slam_folder_button.font()
         slam_font.setPixelSize(13)   # "Resolution" 用預設字級會超出 80 px
-        for button in (self.slam_folder_button, self.slam_load_button, self.slam_save_button,
+        for button in (self.slam_folder_button, self.slam_load_button, self.slam_save_button, self.slam_getMap_button,
                        self.slam_relocate_button, self.slam_reset_button, self.slam_resolution_button):
             button.setFont(slam_font)
 
@@ -1675,6 +1665,41 @@ class Ui_MainWindow(object):
         self.remoteControl_byUI_button.click()
         #self.action_camera.trigger()
 
+    def setMapImage(self, info):
+        """設定地圖圖片、實際尺寸與原點。info: {"file", "width_m", "zero_pixel"}。
+
+        圖片沒有變形 (每像素長寬相同)，所以只需要寬度，高度依圖片長寬比換算。
+        """
+        qimage = QImage(info["file"])
+        if qimage.isNull():
+            raise FileNotFoundError(f"Cannot load map image: {info['file']} "
+                                    "(rebuild msi_robot_gui so feather/ assets are installed)")
+        self.qimage = qimage
+        self.mapZoom          = 0
+        self.viewer_mapWidth  = self.qimage.size().width()
+        self.viewer_mapHeight = self.qimage.size().height()
+        self.real_mapWidth    = info["width_m"] # real world unit::meter
+        self.real_mapHeight   = self.real_mapWidth * self.viewer_mapHeight / self.viewer_mapWidth   # unit::meter (換算值)
+        self.max_mapWidth     = self.viewer_mapWidth *3
+        self.max_mapHeight    = self.viewer_mapHeight*3
+        self.offset_mapWidth  = int(self.viewer_mapWidth /15)
+        self.offset_mapHeight = int(self.viewer_mapHeight/15)
+
+        # 地圖原點 = 圖片左下角的世界座標 (unit::meter，同 ROS map yaml 的 origin)。
+        # zero_pixel = 世界座標 (0, 0) 在原圖上的像素 (由左上角算起)
+        zero_x, zero_y        = info["zero_pixel"]
+        resolution            = self.real_mapWidth / self.viewer_mapWidth
+        self.mapOrigin_x       = -zero_x * resolution
+        self.mapOrigin_y       = -(self.viewer_mapHeight - zero_y) * resolution
+
+    def changeMap(self, info):
+        """執行中更換地圖，並切回一般地圖畫面。"""
+        self.setMapImage(info)
+        self.viewer_mapDrawer.setPixmap(QPixmap.fromImage(self.qimage))
+        self.refreshMapInfo()
+        if self.isSlamMap():
+            self.clickWorldButton()
+
     def refreshMapInfo(self):
         # m/px，不四捨五入 (0.84 與 0.83995 的差距在地圖邊緣會累積成數公尺)
         self.mapResolution     =  self.real_mapWidth / self.viewer_mapWidth
@@ -1698,6 +1723,33 @@ class Ui_MainWindow(object):
             # 等比例縮小，完整放進 label (置中，不裁切)
             label = self.viewerCamera_2_lable
             label.setPixmap(QPixmap.fromImage(q_image).scaled(label.size(), Qt.KeepAspectRatio, Qt.SmoothTransformation))
+
+    def clearCamera(self, frame_id):
+        if frame_id in self.viewerCamera_raw:
+            self.viewerCamera_raw[frame_id] = None
+        (self.viewerCamera_0_lable, self.viewerCamera_1_lable, self.viewerCamera_2_lable)[frame_id].clear()
+
+    def showCameraTopicMenu(self, pos, items, on_select):
+        """在 pos 彈出 topic 選單。items: [(topic, "current"/"shown"/"free", 是否有發布者), ...]"""
+        menu = QtWidgets.QMenu(self.viewerSensor_middle_frame)
+        menu.setAttribute(Qt.WA_DeleteOnClose)
+        if not items:
+            menu.addAction("沒有 image_raw topic").setEnabled(False)
+        colors = {"current": ("#e75480", "#f07a9e"),     # 粉紅：這個畫面正在顯示
+                  "shown":   ("#646262", "#7d7a7a"),     # 灰：其他畫面正在顯示
+                  "free":    ("#1e6fd9", "#4a90e8")}     # 藍：未顯示
+        for topic, state, published in items:
+            button = QtWidgets.QPushButton(topic if published else f"{topic}  (無發布者)")
+            color, hover = colors[state]
+            button.setStyleSheet(f"QPushButton {{ background-color: {color}; color: white; border: none;"
+                                 f" padding: 6px 12px; margin: 1px; text-align: left; }}"
+                                 f"QPushButton:hover {{ background-color: {hover}; }}")
+            button.clicked.connect(lambda _, t=topic: (menu.close(), on_select(t)))
+            action = QtWidgets.QWidgetAction(menu)
+            action.setDefaultWidget(button)
+            menu.addAction(action)
+        menu.popup(pos)
+        return menu
 
     def rotatePixmap(self, pixmap, quarter_turns_left):
         # Qt 的 rotate 正值為順時針，向左轉 = 負角度
